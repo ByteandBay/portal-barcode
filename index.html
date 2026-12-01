@@ -91,6 +91,14 @@
             {{ showSettings ? 'Tutup Setting' : 'Setting Barcode' }}
           </button>
 
+          <!-- Download Diagnostic Log (.txt) -->
+          <button @click="downloadErrorLogTxt" type="button" title="Unduh Laporan Log & Error (.txt)"
+            class="px-2.5 py-1.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-1"
+            :class="errorLogCount > 0 ? 'bg-rose-50 border-rose-300 text-rose-700 hover:bg-rose-100' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'">
+            <span>Log</span>
+            <span v-if="errorLogCount > 0" class="px-1.5 py-0.2 rounded-full bg-rose-600 text-white text-[10px] font-extrabold">{{ errorLogCount }}</span>
+          </button>
+
           <!-- Menu Portal -->
           <button @click="portalMenuOpen = true" type="button"
             class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-all">
@@ -921,6 +929,7 @@
     const REMOTE_SESSION_UNLOCK_KEY = 'vapeboss_barcode_remote_unlocked_v1';
     const REMOTE_SESSION_SENDER_KEY = 'vapeboss_barcode_remote_sender_v1';
     const REMOTE_ACCESS_PASSWORD = 'WarehouseVB';
+    const DIAGNOSTIC_LOG_STORAGE_KEY = 'vapeboss_barcode_diag_logs_v1';
 
     function getFactorySettings() {
       return {
@@ -1023,10 +1032,15 @@
           remoteItems: [],
           isSendingRemoteQueue: false,
 
+          diagnosticLogs: [],
+          lastSentZplPreview: '',
           toast: { show: false, message: '', type: 'info', timer: null }
         };
       },
       computed: {
+        errorLogCount() {
+          return this.diagnosticLogs.filter(l => l.level === 'ERROR').length;
+        },
         validRemoteItems() {
           return this.remoteItems.filter(it => String(it.kode !== undefined && it.kode !== null ? it.kode : '').trim() !== '' && (parseInt(it.qty, 10) || 0) > 0);
         },
@@ -1120,6 +1134,7 @@
         this.loadPortalLinks();
         this.loadLocalSettings();
         this.restoreRemoteSession();
+        this.loadDiagnosticLogs();
         this.detectPrinters(false, false);
         this.fetchQueueAndConfig(false);
         this.startPolling();
@@ -1313,6 +1328,70 @@
           this.toast.show = true;
           this.toast.timer = setTimeout(() => { this.toast.show = false; }, 3500);
         },
+        loadDiagnosticLogs() {
+          try {
+            const raw = localStorage.getItem(DIAGNOSTIC_LOG_STORAGE_KEY);
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (Array.isArray(parsed)) this.diagnosticLogs = parsed.slice(-120);
+            }
+          } catch (e) {}
+        },
+        recordDiagLog(level, category, message, detail = '') {
+          const entry = {
+            ts: new Date().toLocaleString('id-ID', { hour12: false }),
+            level: String(level || 'INFO').toUpperCase(),
+            category: String(category || 'SYSTEM'),
+            message: String(message || ''),
+            detail: detail ? String(detail).slice(0, 600) : ''
+          };
+          this.diagnosticLogs.push(entry);
+          if (this.diagnosticLogs.length > 120) {
+            this.diagnosticLogs = this.diagnosticLogs.slice(-120);
+          }
+          try {
+            localStorage.setItem(DIAGNOSTIC_LOG_STORAGE_KEY, JSON.stringify(this.diagnosticLogs));
+          } catch (e) {}
+        },
+        downloadErrorLogTxt() {
+          const nowStr = new Date().toLocaleString('id-ID', { hour12: false });
+          const lines = [];
+          lines.push('=== LAPORAN DIAGNOSTIK & ERROR PORTAL BARCODE (PORTAL D) ===');
+          lines.push('Waktu Ekspor      : ' + nowStr);
+          lines.push('Status Printer    : ' + this.printerStatus);
+          lines.push('Endpoint Printer  : ' + this.printerBaseUrl);
+          lines.push('Printer Terpilih  : ' + (this.selectedPrinterObj ? (this.selectedPrinterObj.name + ' | UID: ' + this.selectedPrinterObj.uid + ' | Conn: ' + (this.selectedPrinterObj.connection || '-')) : 'TIDAK ADA'));
+          lines.push('Auto-Print        : ' + (this.autoPrintEnabled ? 'ON' : 'OFF'));
+          lines.push('Antrean Menunggu  : ' + this.pendingJobs.length + ' | Selesai: ' + this.completedJobs.length);
+          lines.push('Error Sinkron GAS : ' + (this.queueSyncError || '-'));
+          lines.push('User Agent        : ' + navigator.userAgent);
+          lines.push('');
+          lines.push('--- SETTING BARCODE AKTIF ---');
+          lines.push(JSON.stringify(this.settings, null, 2));
+          lines.push('');
+          if (this.lastSentZplPreview) {
+            lines.push('--- CUPLIKAN ZPL TERAKHIR YANG DIKIRIM ---');
+            lines.push(this.lastSentZplPreview);
+            lines.push('');
+          }
+          lines.push('--- RIWAYAT LOG & ERROR (' + this.diagnosticLogs.length + ' ENTRI) ---');
+          if (this.diagnosticLogs.length === 0) {
+            lines.push('(Belum ada catatan log/error)');
+          } else {
+            this.diagnosticLogs.forEach(l => {
+              lines.push('[' + l.ts + '] [' + l.level + '] [' + l.category + '] ' + l.message + (l.detail ? ' | Detail: ' + l.detail : ''));
+            });
+          }
+          const blob = new Blob([lines.join('\r\n')], { type: 'text/plain;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
+          a.href = url;
+          a.download = 'portal_barcode_log_' + stamp + '.txt';
+          a.click();
+          URL.revokeObjectURL(url);
+          this.showToast('Laporan log (.txt) diunduh.', 'info');
+        },
         async fetchGasJson(url, options = {}, retries = 2) {
           const opts = Object.assign({ redirect: 'follow', cache: 'no-store' }, options);
           for (let attempt = 1; attempt <= retries; attempt++) {
@@ -1418,6 +1497,7 @@
             }
           } catch (err) {
             this.queueSyncError = 'Gagal terhubung ke server antrean GAS.';
+            this.recordDiagLog('ERROR', 'GAS_SYNC', 'Gagal sinkron antrean dari GAS', (err && err.message) ? err.message : String(err));
             if (manualTrigger) {
               this.showToast('Gagal mengambil antrean dari server.', 'error');
             }
@@ -1630,10 +1710,19 @@
         sanitizeZplText(str) {
           return String(str || '').replace(/[\^~]/g, ' ').replace(/\r?\n/g, ' ').trim();
         },
-        buildZplFromItems(items) {
-          const s = this.settings;
-          const cols = Math.max(1, Math.min(3, parseInt(s.columns, 10) || 3));
-          const colOffsets = [Number(s.xCol1) || 10, Number(s.xCol2) || 300, Number(s.xCol3) || 585];
+        safeInt(val, fallback, minVal = 0) {
+          const n = Math.round(Number(val));
+          if (!Number.isFinite(n)) return Math.max(minVal, fallback);
+          return Math.max(minVal, n);
+        },
+        buildZplRowBlocks(items) {
+          const s = Object.assign(getFactorySettings(), this.settings || {});
+          const cols = Math.max(1, Math.min(3, this.safeInt(s.columns, 3, 1)));
+          const colOffsets = [
+            this.safeInt(s.xCol1, 10, 0),
+            this.safeInt(s.xCol2, 300, 0),
+            this.safeInt(s.xCol3, 585, 0)
+          ];
           const stickerQueue = [];
 
           for (const it of items) {
@@ -1650,55 +1739,80 @@
             }
           }
 
-          if (stickerQueue.length === 0) return '';
+          if (stickerQueue.length === 0) return { header: '', blocks: [] };
 
-          const darknessNum = Math.max(0, Math.min(30, Number(s.darkness) || 18));
+          const darknessNum = Math.min(30, this.safeInt(s.darkness, 18, 0));
           const darknessStr = String(darknessNum).padStart(2, '0');
-          const speed = Math.max(1, Math.min(6, Number(s.speed) || 2));
+          const speed = Math.min(6, this.safeInt(s.speed, 2, 1));
           const qrLevel = ['L', 'M', 'Q', 'H'].includes(String(s.qrErrorLevel || 'L').toUpperCase())
             ? String(s.qrErrorLevel).toUpperCase()
             : 'L';
 
-          const rowBlocks = [];
-          for (let i = 0; i < stickerQueue.length; i += cols) {
-            let block = '^XA\r\n';
-            block += '~SD' + darknessStr + '\r\n';
-            block += '^PR' + speed + '\r\n';
+          const xQr = this.safeInt(s.xQr, 0, 0);
+          const yQr = this.safeInt(s.yQr, 25, 0);
+          const magQr = Math.min(10, this.safeInt(s.magQr, 3, 1));
+          const xSku = this.safeInt(s.xSku, 70, 0);
+          const ySku = this.safeInt(s.ySku, 15, 0);
+          const fhSku = this.safeInt(s.fontHeightSku, 15, 8);
+          const fwSku = this.safeInt(s.fontWidthSku, 11, 6);
+          const xMg = this.safeInt(s.xMg, 205, 0);
+          const yMg = this.safeInt(s.yMg, 15, 0);
+          const fhMg = this.safeInt(s.fontHeightMg, 16, 8);
+          const fwMg = this.safeInt(s.fontWidthMg, 14, 6);
+          const xName = this.safeInt(s.xName, 70, 0);
+          const fhName = this.safeInt(s.fontHeightName, 20, 8);
+          const fwName = this.safeInt(s.fontWidthName, 12, 6);
+          const nameBlockWidth = this.safeInt(s.nameBlockWidth, 160, 40);
+          const maxNameLines = Math.min(8, this.safeInt(s.maxNameLines, 5, 1));
+          const visualLineSpacing = this.safeInt(s.visualLineSpacing, 2, -10);
+          const xSep = this.safeInt(s.xSep, 30, 0);
+          const ySep = this.safeInt(s.ySep, 35, 0);
+          const fhSep = this.safeInt(s.fontHeightSep, 60, 10);
+          const fwSep = this.safeInt(s.fontWidthSep, 35, 10);
+          const sepText = this.sanitizeZplText(s.sepText || '<<<>>>') || '<<<>>>';
 
+          const header = '~SD' + darknessStr + '\r\n';
+          const blocks = [];
+          for (let i = 0; i < stickerQueue.length; i += cols) {
+            let block = '^XA\r\n^LH0,0\r\n^PR' + speed + '\r\n';
             for (let c = 0; c < cols; c++) {
               const slot = stickerQueue[i + c];
               if (!slot) break;
               const xBase = colOffsets[c] || 0;
 
               if (slot.type === 'SEP') {
-                block += '^FO' + (xBase + Number(s.xSep)) + ',' + Number(s.ySep) + '^A0N,' + Number(s.fontHeightSep) + ',' + Number(s.fontWidthSep) + '^FD' + this.sanitizeZplText(s.sepText) + '^FS\r\n';
+                block += '^FO' + (xBase + xSep) + ',' + ySep + '^A0N,' + fhSep + ',' + fwSep + '^FD' + sepText + '^FS\r\n';
               } else {
-                block += '^FO' + (xBase + Number(s.xQr)) + ',' + Number(s.yQr) + '^BQN,2,' + Number(s.magQr) + '^FD' + qrLevel + 'A,' + slot.sku + '^FS\r\n';
-                block += '^FO' + (xBase + Number(s.xSku)) + ',' + Number(s.ySku) + '^A0N,' + Number(s.fontHeightSku) + ',' + Number(s.fontWidthSku) + '^FD' + slot.sku + '^FS\r\n';
+                block += '^FO' + (xBase + xQr) + ',' + yQr + '^BQN,2,' + magQr + '^FD' + qrLevel + 'A,' + slot.sku + '^FS\r\n';
+                block += '^FO' + (xBase + xSku) + ',' + ySku + '^A0N,' + fhSku + ',' + fwSku + '^FD' + slot.sku + '^FS\r\n';
                 if (slot.topRight) {
-                  block += '^FO' + (xBase + Number(s.xMg)) + ',' + Number(s.yMg) + '^A0N,' + Number(s.fontHeightMg) + ',' + Number(s.fontWidthMg) + '^FD' + slot.topRight + '^FS\r\n';
+                  block += '^FO' + (xBase + xMg) + ',' + yMg + '^A0N,' + fhMg + ',' + fwMg + '^FD' + slot.topRight + '^FS\r\n';
                 }
-                const yDyn = this.calcDynamicNameY(slot.nama);
-                block += '^FO' + (xBase + Number(s.xName)) + ',' + yDyn + '^A0N,' + Number(s.fontHeightName) + ',' + Number(s.fontWidthName) + '^FB' + Number(s.nameBlockWidth) + ',' + Number(s.maxNameLines) + ',' + Number(s.visualLineSpacing) + ',L^FD' + slot.nama + '^FS\r\n';
+                const yDyn = Math.max(0, Math.round(this.calcDynamicNameY(slot.nama)));
+                block += '^FO' + (xBase + xName) + ',' + yDyn + '^A0N,' + fhName + ',' + fwName + '^FB' + nameBlockWidth + ',' + maxNameLines + ',' + visualLineSpacing + ',L^FD' + slot.nama + '^FS\r\n';
               }
             }
-            block += '^XZ\r\n';
-            rowBlocks.push(block);
+            block += '^PQ1\r\n^XZ\r\n';
+            blocks.push(block);
           }
-          return rowBlocks.join('');
+          return { header, blocks };
+        },
+        buildZplFromItems(items) {
+          const built = this.buildZplRowBlocks(items);
+          if (built.blocks.length === 0) return '';
+          return built.header + built.blocks.join('');
         },
         buildZplChunksFromItems(items) {
-          const fullZpl = this.buildZplFromItems(items);
-          if (!fullZpl) return [];
+          const built = this.buildZplRowBlocks(items);
+          if (built.blocks.length === 0) return [];
           const everyStickers = Math.max(0, parseInt(this.settings.cooldownEveryStickers, 10) || 0);
-          const cols = Math.max(1, Math.min(3, parseInt(this.settings.columns, 10) || 3));
-          if (everyStickers <= 0) return [fullZpl];
+          const cols = Math.max(1, Math.min(3, this.safeInt(this.settings.columns, 3, 1)));
+          if (everyStickers <= 0) return [built.header + built.blocks.join('')];
           const rowsPerChunk = Math.max(1, Math.floor(everyStickers / cols));
-          const rawBlocks = fullZpl.split('^XZ\r\n').filter(Boolean).map(b => b + '^XZ\r\n');
-          if (rawBlocks.length <= rowsPerChunk) return [fullZpl];
+          if (built.blocks.length <= rowsPerChunk) return [built.header + built.blocks.join('')];
           const chunks = [];
-          for (let i = 0; i < rawBlocks.length; i += rowsPerChunk) {
-            chunks.push(rawBlocks.slice(i, i + rowsPerChunk).join(''));
+          for (let i = 0; i < built.blocks.length; i += rowsPerChunk) {
+            chunks.push(built.header + built.blocks.slice(i, i + rowsPerChunk).join(''));
           }
           return chunks;
         },
@@ -1765,6 +1879,9 @@
           }
         },
         async sendRawZplToPrinter(zplData) {
+          if (!zplData || /\bNaN\b|\bundefined\b/.test(zplData)) {
+            throw new Error('Data ZPL tidak valid (terdeteksi nilai kosong/NaN pada Setting Barcode). Klik Reset Factory lalu Simpan Default.');
+          }
           for (let attempt = 1; attempt <= 2; attempt++) {
             if (!this.selectedPrinterObj || attempt === 2) {
               if (attempt === 2) {
@@ -1779,6 +1896,7 @@
             }
             try {
               const plainDevice = JSON.parse(JSON.stringify(this.selectedPrinterObj));
+              this.lastSentZplPreview = String(zplData).slice(0, 1200);
               const res = await this.fetchWithTimeout(this.printerBaseUrl + '/write', {
                 method: 'POST',
                 headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -1787,10 +1905,13 @@
                   data: zplData
                 })
               }, 8000);
+              const respText = await res.text().catch(() => '');
               if (res.ok) {
                 this.printerStatus = 'connected';
+                this.recordDiagLog('INFO', 'PRINT_OK', 'ZPL terkirim (' + zplData.length + ' bytes) ke ' + (plainDevice.name || 'Zebra'), 'HTTP ' + res.status + (respText ? ' | Resp: ' + respText : ''));
                 return;
               }
+              this.recordDiagLog('ERROR', 'PRINT_HTTP', 'Gagal kirim ZPL attempt ' + attempt + ' (HTTP ' + res.status + ')', respText);
               if (attempt === 2) {
                 this.printerStatus = 'offline';
                 throw new Error('Gagal mengirim data ZPL ke printer (HTTP ' + res.status + ').');
@@ -1849,6 +1970,7 @@
               }
               this.showToast('Berhasil dicetak: ' + this.currentPrintLabel, 'success');
             } catch (err) {
+              this.recordDiagLog('ERROR', 'PRINT_FAIL', 'Gagal mencetak: ' + (task.label || 'Barcode'), (err && err.message) ? err.message : String(err));
               this.showToast(err.message || 'Gagal mencetak ke Zebra.', 'error');
               if (task.jobIdsToMarkDone) {
                 task.jobIdsToMarkDone.forEach(id => this.queuedAutoJobIds.delete(id));
